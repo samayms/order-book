@@ -66,7 +66,8 @@ SubmitResult OrderBook::submit(const LimitOrder& order) {
     // GTC: one index probe (reserve) both rejects a duplicate and locates the
     // slot to write if the order rests. Duplicate is detected before the pool
     // allocation so it keeps precedence over capacity_exceeded; the reserved
-    // slot is committed in O(1) only if a remainder rests.
+    // slot is committed only if a remainder rests, with a second probe only if
+    // matching erased a filled maker in between.
     const auto reservation{index_.reserve(order.id)};
     if (reservation.duplicate) {
         return reject(order.id, Status::duplicate_order_id, order.quantity);

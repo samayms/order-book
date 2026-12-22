@@ -92,6 +92,42 @@ the reproducible performance gate.
 Maximum latency is intentionally omitted from comparisons because it is dominated by
 OS scheduling noise in this short local run; the executable still prints it.
 
+## ID-index rebuild stall removed (2026-12-22)
+
+Hypothesis: replacing tombstones and their full-table rebuild with backward-shift
+deletion removes a periodic stall without costing throughput.
+
+Environment: Apple M4 Pro on battery, Apple Clang 21, `-O2` + LTO, 10,000-order prefill.
+These runs use a newer compiler than the July ledger above, so all three stages were
+rebuilt and rerun together. Throughput is the mean of 6 alternating rounds of
+`orderbook_benchmark` with default arguments; every run reported checksum
+`3499512000`.
+
+| Stage | Throughput |
+|---|---:|
+| `bc0752d` source with the shipped build flags | 23.3M ops/s |
+| `7eb9c2f` (July hot-path work) | 32.4M ops/s |
+| backward-shift deletion | **40.6M ops/s** |
+
+Stalls came from a temporary harness that timed every operation, 14M per run, over
+three runs of each version. `random` is randomized adds and cancels with up to about
+2,000 extra live orders and IDs that are never reused. Ranges are across runs.
+
+| Workload | Version | ops over 20 us | p99.99 |
+|---|---|---:|---:|
+| standard | before | 1,277-1,279 | 1.3-3.3 us |
+| standard | after | 10-22 | 0.21 us |
+| random | before | 1,500-1,559 | 83-84 us |
+| random | after | 22-58 | 0.33-0.50 us |
+
+A control loop that never touched the book saw 0-16 pauses over 20 us per 14M
+samples, so most of what remains on the standard workload is probably the operating
+system. Throughput on `random` rose from 9.3M to about 10.6M ops/s.
+
+This host's timer advances in 41.67 ns steps. Stall counts are far above that, but
+sub-100 ns percentiles here are one or two ticks and should not be quoted as precise
+latencies.
+
 ## Multibook coordination benchmark (FourBookEngine)
 
 `benchmarks/four_book_benchmark.cpp` measures the **coordination layer** of

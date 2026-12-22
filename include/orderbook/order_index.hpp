@@ -19,16 +19,15 @@ public:
 
     // Two-phase insert for the GTC path: reserve() does one probe that both
     // detects a duplicate and locates the slot the entry would occupy; commit()
-    // writes that slot in O(1) after matching decides the order rests. This
-    // replaces a separate contains()+insert() (two probes) with one. Between
-    // reserve() and commit() the only index mutations are erase()s of filled
-    // makers, which turn occupied slots into tombstones and never create an
-    // empty slot or rebuild, so the reserved position stays valid.
+    // writes that slot after matching decides the order rests. Only erase() may
+    // run in between. An erase can move entries, so the reservation records the
+    // erase count and commit() probes again if it has changed.
     struct Reservation {
         std::size_t slot{0};
+        std::uint64_t erase_count{0};
         bool duplicate{false};
     };
-    [[nodiscard]] Reservation reserve(OrderId id) noexcept;
+    [[nodiscard]] Reservation reserve(OrderId id) const noexcept;
     void commit(Reservation reservation, OrderId id, OrderHandle handle) noexcept;
 
     [[nodiscard]] bool contains(OrderId id) const noexcept { return find(id).has_value(); }
@@ -37,7 +36,7 @@ public:
     [[nodiscard]] std::size_t table_capacity() const noexcept { return entries_.size(); }
 
 private:
-    enum class EntryState : std::uint8_t { empty, occupied, tombstone };
+    enum class EntryState : std::uint8_t { empty, occupied };
 
     struct Entry {
         OrderId id{};
@@ -47,15 +46,14 @@ private:
 
     [[nodiscard]] static std::uint64_t hash(OrderId id) noexcept;
     [[nodiscard]] std::size_t bucket(OrderId id) const noexcept;
-    void rebuild() noexcept;
-    static void insert_unchecked(std::vector<Entry>& entries, OrderId id,
-                                 OrderHandle handle) noexcept;
+    [[nodiscard]] std::size_t next(std::size_t index) const noexcept {
+        return (index + 1) & (entries_.size() - 1);
+    }
 
     std::vector<Entry> entries_;
-    std::vector<Entry> scratch_;
     std::size_t maximum_entries_{0};
     std::size_t size_{0};
-    std::size_t tombstone_count_{0};
+    std::uint64_t erase_count_{0};
 };
 
 }  // namespace orderbook

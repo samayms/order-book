@@ -141,12 +141,15 @@ carry intrusive `previous` and `next` handles for their price-level FIFO.
 ### Order ID index
 
 A fixed-capacity, open-addressed hash table maps `OrderId` to `OrderHandle`. It is
-allocated once at construction, uses empty/occupied/tombstone states, and maintains a
-load factor below 0.5. This removes the per-entry allocations of
+allocated once at construction, uses linear probing over empty/occupied slots, and keeps
+the load factor at or below 0.5. Erase uses backward-shift deletion: it moves later entries of the
+same probe run back into the hole, so no deleted markers remain and the table never
+needs a rebuild. This removes the per-entry allocations of
 `std::unordered_map<std::string, ...>` from the prototype and partial rewrite.
 
-- expected lookup/insert/erase: O(1)
-- worst case: O(table capacity)
+- expected lookup/insert/erase: O(1); erase also walks to the end of its probe run
+- worst case: O(active orders), if every entry fell in one probe run
+- no periodic maintenance, so no operation pays for earlier deletions
 - no allocation after construction
 
 ### Price levels
@@ -177,8 +180,9 @@ deep-FIFO, multi-level, and randomized holdout workloads with identical checksum
 - **Top-of-book cancel fast path**: when the cancelled order's price is already
   `begin()`, its level iterator is taken in O(1) instead of an O(log P) find.
 - **Two-phase GTC index insert** (`OrderIndex::reserve`/`commit`): one probe both
-  detects a duplicate and locates the destination slot; the slot is committed in
-  O(1) only if a remainder rests, replacing a separate `contains`+`insert`.
+  detects a duplicate and locates the destination slot; the slot is committed
+  only if a remainder rests, replacing a separate `contains`+`insert`. If matching
+  erased a filled maker in between, entries may have moved, so `commit` probes again.
   Duplicate detection stays before the pool allocation, preserving
   duplicate-over-capacity precedence and rejection atomicity.
 - **Non-crossing GTC fast path**: a GTC that cannot cross the best opposite price
@@ -354,18 +358,18 @@ them here; the sections above give the mechanics.
   links. Free nodes use the dedicated `next_free` handle; active nodes use
   `previous`/`next` for their price-level FIFO.
 - **Fixed-capacity open-addressed hash index (`OrderId → OrderHandle`) with
-  empty/occupied/tombstone slots and a power-of-two mask**, chosen over
+  empty/occupied slots and a power-of-two mask**, chosen over
   `std::unordered_map<std::string, …>` (§5 Order ID index). Rationale: O(1)
-  expected lookup at load factor < 0.5 with zero per-entry allocation after
+  expected lookup at load factor <= 0.5 with zero per-entry allocation after
   construction.
-- **Tombstone deletion with a preallocated scratch-table rebuild when tombstones exceed
-  `table_size / 8`** (`ORDERBOOK_TOMBSTONE_REBUILD_DIVISOR`). Rationale: the
-  divisor was swept as a compile-time knob; 8 was the measured peak (too-rare
-  rebuilds lengthen probe chains, too-frequent rebuilds dominate). See
-  `benchmarking.md`. Backward-shift deletion was considered and rejected for this
-  iteration: relocating entries on erase is incompatible with the current
-  slot-index reservation token, and profiling did not identify the index as the
-  next bottleneck.
+- **Backward-shift deletion in the ID index.** Rationale: it replaced tombstones,
+  whose cleanup rebuilt the whole table inside a single request once
+  `table_size / 8` had accumulated (about 55 us, roughly once per 10,000 operations
+  on the standard workload). Backward shift pays a small cost on each erase
+  instead, and shorter probe runs also raised throughput. Tradeoffs: erase must hash
+  the entries after the hole, and entries can move, so a pending reservation records
+  the index's erase count and `commit` probes again when it has changed. See
+  `benchmarking.md`.
 - **`std::map<Price, Level>` (descending for bids, ascending for asks); best price
   is always `begin()`** (§5 Price levels). Rationale: O(1) best price, ordered
   iteration for sweeps, O(log P) create/find/erase. Flat/bounded price structures
@@ -382,8 +386,8 @@ them here; the sections above give the mechanics.
 - **Non-crossing GTC fast path:** a GTC that cannot cross the best opposite price
   rests directly without entering the matching loop.
 - **Two-phase GTC index insert (`OrderIndex::reserve`/`commit`):** one probe both
-  detects a duplicate and locates the destination slot; the slot is committed in
-  O(1) only if a remainder rests. Preserves duplicate-over-capacity precedence
+  detects a duplicate and locates the destination slot; the slot is committed
+  only if a remainder rests, with a second probe if matching erased a maker. Preserves duplicate-over-capacity precedence
   (duplicate is detected before the pool allocation) and rejection atomicity.
   Each of these four was validated in isolation with interleaved A/B benchmarking
   and a paired t-test. A temporary supplemental holdout harness found no regression;

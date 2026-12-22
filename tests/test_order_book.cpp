@@ -8,7 +8,9 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <optional>
 #include <string>
+#include <unordered_map>
 
 namespace {
 
@@ -86,7 +88,7 @@ int main() {
         }
         for (std::uint64_t value{9}; value <= 12; ++value) {
             suite.expect(index.insert(id(value), static_cast<orderbook::OrderHandle>(value)),
-                         "index failed to reuse tombstoned storage");
+                         "index failed to reuse erased storage");
         }
         for (std::uint64_t value{2}; value <= 8; value += 2) {
             suite.expect(index.contains(id(value)), "surviving index entry was lost");
@@ -113,7 +115,7 @@ int main() {
         suite.equal(index.find(id(3)), std::optional<orderbook::OrderHandle>{2},
                     "erase invalidated a pending reservation");
 
-        suite.expect(index.erase(id(1)), "erase before tombstone reuse failed");
+        suite.expect(index.erase(id(1)), "erase before slot reuse failed");
         const auto reused{index.reserve(id(1))};
         suite.expect(!reused.duplicate, "erased id remained duplicate");
         index.commit(reused, id(1), 3);
@@ -121,6 +123,51 @@ int main() {
                     "reservation did not reuse erased id storage");
         suite.equal(index.size(), std::size_t{2},
                     "two-phase reservation corrupted index size");
+    });
+
+    suite.run("order index matches a reference map under random churn", [&] {
+        // Small tables force long, wrapping probe runs, so erases move entries.
+        for (const std::size_t capacity : {std::size_t{4}, std::size_t{16}, std::size_t{61}}) {
+            orderbook::OrderIndex index{capacity};
+            std::unordered_map<std::uint64_t, orderbook::OrderHandle> model;
+            std::uint64_t state{0x9b97f4a7c15f39ccULL + capacity};
+            auto next_random = [&] {
+                state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+                return state >> 33U;
+            };
+            const std::uint64_t id_range{capacity * 2};
+            for (std::uint32_t step{0}; step < 20'000; ++step) {
+                const std::uint64_t value{next_random() % id_range + 1};
+                if (next_random() % 2 == 0) {
+                    suite.equal(index.erase(id(value)), model.erase(value) == 1,
+                                "erase disagreed with the reference map");
+                } else if (model.size() < capacity) {
+                    const auto reservation{index.reserve(id(value))};
+                    suite.equal(reservation.duplicate, model.contains(value),
+                                "duplicate detection disagreed with the reference map");
+                    if (!reservation.duplicate) {
+                        // Erase up to three others while the reservation is pending,
+                        // as a crossing GTC does when it fills resting makers.
+                        for (std::uint64_t count{next_random() % 4}; count > 0; --count) {
+                            const std::uint64_t other{next_random() % id_range + 1};
+                            suite.equal(index.erase(id(other)), model.erase(other) == 1,
+                                        "erase during a reservation disagreed");
+                        }
+                        index.commit(reservation, id(value), step);
+                        model.emplace(value, step);
+                    }
+                }
+                suite.equal(index.size(), model.size(), "index size drifted");
+                for (std::uint64_t check{1}; check <= id_range; ++check) {
+                    const auto expected{model.find(check)};
+                    suite.equal(index.find(id(check)),
+                                expected == model.end()
+                                    ? std::nullopt
+                                    : std::optional<orderbook::OrderHandle>{expected->second},
+                                "lookup disagreed with the reference map");
+                }
+            }
+        }
     });
 
     suite.run("noncrossing limits rest and expose top of book", [&] {
